@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { parseRSS } from "./core/rss";
 import { parseGitHubEvents } from "./core/github";
 import { parseSocialPosts } from "./core/social";
+import { calculateStreak } from "./core/streaks";
 import type { Activity } from "./core/types";
 
 type Bindings = {
@@ -15,9 +16,26 @@ api.get("/activities/:userId", async (c) => {
   const { results } = await c.env.accountability_db
     .prepare("SELECT * FROM activities WHERE user_id = ? ORDER BY timestamp DESC")
     .bind(userId)
-    .all<Activity>();
+    .all<any>();
   
-  return c.json(results);
+  const activities = results.map(row => ({
+    ...row,
+    metadata: typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata
+  }));
+
+  const streak = calculateStreak(activities);
+  
+  return c.json({ activities, streak });
+});
+
+// Seed route for development
+api.get("/seed/:userId", async (c) => {
+  const userId = c.req.param("userId");
+  await c.env.accountability_db
+    .prepare("INSERT OR REPLACE INTO accountability (user_id, github_username, rss_feed_url) VALUES (?, ?, ?)")
+    .bind(userId, "moe", "https://news.ycombinator.com/rss")
+    .run();
+  return c.json({ success: true, message: `User ${userId} seeded.` });
 });
 
 api.post("/sync/:userId", async (c) => {
@@ -35,9 +53,15 @@ api.post("/sync/:userId", async (c) => {
 
   // 1. Sync RSS
   if (user.rss_feed_url) {
-    const res = await fetch(user.rss_feed_url);
-    const xml = await res.text();
-    activities.push(...parseRSS(xml));
+    try {
+      const res = await fetch(user.rss_feed_url);
+      if (res.ok) {
+        const xml = await res.text();
+        activities.push(...parseRSS(xml));
+      }
+    } catch (e) {
+      console.error("RSS fetch failed", e);
+    }
   }
 
   // 2. Sync GitHub (Mocked for now or use real fetch if username exists)
